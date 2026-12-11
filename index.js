@@ -195,6 +195,7 @@ function checkNicknames(guild, roster) {
   }
   const used = new Set();
   const problems = [];
+  const renames = []; // { member, ch } — nickname is only the first name of a unique character
   let ok = 0;
   const okIds = new Set();
   for (const m of guild.members.cache.values()) {
@@ -215,11 +216,45 @@ function checkNicknames(guild, roster) {
     if (ch.cls && chosen.length && !chosen.includes(ch.cls)) {
       problems.push(`• ⚠️ **${m.displayName}** — героят ${ch.full} е **${ch.cls}**, а в Discord: ${chosen.join(', ')}`);
     } else if (partial) {
+      if (nick === norm(ch.first)) renames.push({ member: m, ch });
       problems.push(`• ⚠️ **${m.displayName}** — само първото име съвпада (в играта: ${ch.full})`);
     } else ok++, okIds.add(m.id);
   }
   const notInDiscord = roster.filter((c) => !used.has(c)).map((c) => c.full);
-  return { ok, okIds, problems, notInDiscord };
+  return { ok, okIds, problems, notInDiscord, renames };
+}
+
+// Rename "Azshron" -> "Azshron Farstrider" and tell the member why. Returns how many were renamed.
+const GM_CONTACT = process.env.GM_CONTACT || 'GM-а или някой от офицерите';
+async function autoRename(guild, renames) {
+  const logChannel = LOG_CHANNEL_ID ? await client.channels.fetch(LOG_CHANNEL_ID) : null;
+  const log = (text) => logChannel?.send({ content: text, allowedMentions: { parse: [] } }).catch(() => {});
+  let done = 0;
+  for (const { member, ch } of renames.slice(0, 10)) {
+    const oldNick = member.displayName;
+    const newNick = ch.full.slice(0, 32);
+    if (!member.manageable) continue; // owner or higher role — stays in the report for a manual fix
+    try {
+      await member.setNickname(newNick, 'Nickname = in-game character (guild roster)');
+      done++;
+      let dm = '📨 DM изпратен';
+      try {
+        await member.send(
+          [
+            `Здрасти! 👋 В сървъра **${guild.name}** ботът смени ника ти от **${oldNick}** на **${newNick}**, за да съвпада с героя ти в гилдията.`,
+            `Ако това е грешка и това не е твоят герой, свържи се с ${GM_CONTACT}.`,
+          ].join('\n')
+        );
+      } catch {
+        dm = '❌ DM не стигна';
+      }
+      await log(`✏️ Преименуван → <@${member.id}> **${oldNick}** → **${newNick}** (${dm})`);
+    } catch (err) {
+      await log(`⏭️ Преименуване → <@${member.id}> **${oldNick}** → ${newNick}: неуспешно (${err.message})`);
+    }
+  }
+  if (done) console.log(`renamed: ${done}`);
+  return done;
 }
 
 const client = new Client({
@@ -237,7 +272,12 @@ async function refresh() {
   let nickCheck = null;
   try {
     const roster = await fetchGuildRoster();
-    if (roster) nickCheck = checkNicknames(guild, roster);
+    if (roster) {
+      nickCheck = checkNicknames(guild, roster);
+      if (nickCheck.renames.length && (await autoRename(guild, nickCheck.renames))) {
+        nickCheck = checkNicknames(guild, roster); // re-check with the new nicknames
+      }
+    }
   } catch (err) {
     console.error('Nickname check skipped:', err.message);
   }
