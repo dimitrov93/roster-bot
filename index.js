@@ -57,8 +57,9 @@ function buildRoster(guild, nickCheck) {
     .filter((m) => !m.user.bot)
     .sort((a, b) => a.displayName.localeCompare(b.displayName));
 
+  const verified = nickCheck ? nickCheck.okIds : new Set();
   const rows = members.map((m) => ({
-    name: m.displayName,
+    name: m.displayName + (verified.has(m.id) ? ' ✅' : ''),
     classes: rolesOf(m, CLASSES),
     specs: rolesOf(m, SPECS),
     interests: rolesOf(m, INTERESTS),
@@ -81,6 +82,7 @@ function buildRoster(guild, nickCheck) {
   lines.push(`**Специализации:** ${count(SPECS, 'specs')}`);
   lines.push(`**Интереси:** ${count(INTERESTS, 'interests')}`);
   lines.push(`**Класове:** ${count(CLASSES, 'classes')}`);
+  if (nickCheck) lines.push('✅ = никът съвпада с герой в гилдията (име, фамилия и клас)');
   lines.push('');
 
   // Group by first chosen class (players with alts appear under their first class, alts listed after the name)
@@ -194,6 +196,7 @@ function checkNicknames(guild, roster) {
   const used = new Set();
   const problems = [];
   let ok = 0;
+  const okIds = new Set();
   for (const m of guild.members.cache.values()) {
     if (m.user.bot) continue;
     const nick = norm(m.displayName);
@@ -213,10 +216,10 @@ function checkNicknames(guild, roster) {
       problems.push(`• ⚠️ **${m.displayName}** — героят ${ch.full} е **${ch.cls}**, а в Discord: ${chosen.join(', ')}`);
     } else if (partial) {
       problems.push(`• ⚠️ **${m.displayName}** — само първото име съвпада (в играта: ${ch.full})`);
-    } else ok++;
+    } else ok++, okIds.add(m.id);
   }
   const notInDiscord = roster.filter((c) => !used.has(c)).map((c) => c.full);
-  return { ok, problems, notInDiscord };
+  return { ok, okIds, problems, notInDiscord };
 }
 
 const client = new Client({
