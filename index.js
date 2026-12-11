@@ -6,6 +6,14 @@ const { Client, GatewayIntentBits, Events, Partials } = require('discord.js');
 const TOKEN = process.env.DISCORD_TOKEN;
 const GUILD_ID = process.env.GUILD_ID;
 const CHANNEL_ID = process.env.ROSTER_CHANNEL_ID;
+const LOG_CHANNEL_ID = process.env.LOG_CHANNEL_ID; // #bot-log: DM history (also used as the bot's memory)
+const OFFICERS_CHANNEL_ID = process.env.OFFICERS_CHANNEL_ID; // weekly report goes here
+const ROLES_CHANNEL_ID = process.env.ROLES_CHANNEL_ID;
+const MODE = process.env.MODE || 'update'; // 'update' (every 10 min) or 'report' (weekly)
+// Only DM people who joined after this moment (ISO date). Empty = everyone.
+const DM_SINCE = process.env.DM_SINCE ? new Date(process.env.DM_SINCE).getTime() : 0;
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
 
 if (!TOKEN || !GUILD_ID || !CHANNEL_ID) {
   console.error('Missing DISCORD_TOKEN, GUILD_ID or ROSTER_CHANNEL_ID in environment.');
@@ -150,23 +158,131 @@ async function refresh() {
   console.log(`[${new Date().toISOString()}] roster updated (${parts.length} message(s))`);
 }
 
+// ---------- Reminders (DMs) ----------
+
+function missingOf(m) {
+  return [
+    !rolesOf(m, CLASSES).length && 'клас',
+    !rolesOf(m, SPECS).length && 'специализация',
+    !rolesOf(m, INTERESTS).length && 'интереси',
+  ].filter(Boolean);
+}
+
+// Read the bot's own lines in #bot-log: "... 1/2 → <@id> ..." -> { id: { count, last } }
+async function readDmLog(logChannel) {
+  const state = {};
+  let before;
+  for (let page = 0; page < 20; page++) {
+    const batch = await logChannel.messages.fetch({ limit: 100, before });
+    if (!batch.size) break;
+    for (const msg of batch.values()) {
+      if (msg.author.id !== client.user.id) continue;
+      const m = msg.content.match(/(\d)\/2\*{0,2} → <@!?(\d+)>/);
+      if (!m) continue;
+      const cur = state[m[2]] || { count: 0, last: 0 };
+      cur.count = Math.max(cur.count, Number(m[1]));
+      cur.last = Math.max(cur.last, msg.createdTimestamp);
+      state[m[2]] = cur;
+    }
+    before = batch.last().id;
+    if (batch.size < 100) break;
+  }
+  return state;
+}
+
+function dmText(guild, missing) {
+  return [
+    `Здрасти! 👋 В сървъра **${guild.name}** още не си избрал: **${missing.join(', ')}**.`,
+    `Влез в <#${ROLES_CHANNEL_ID}> и натисни емотиконките (клас → специализация → интереси).`,
+    `Каналите на сървъра се отключват, след като избереш интерес.`,
+  ].join('\n');
+}
+
+async function sendReminders(guild) {
+  if (!LOG_CHANNEL_ID || !ROLES_CHANNEL_ID) return;
+  const logChannel = await client.channels.fetch(LOG_CHANNEL_ID);
+  const state = await readDmLog(logChannel);
+  const now = Date.now();
+  let sent = 0;
+
+  for (const m of guild.members.cache.values()) {
+    if (m.user.bot || !m.joinedTimestamp) continue;
+    const missing = missingOf(m);
+    if (!missing.length) continue;
+    if (m.joinedTimestamp < DM_SINCE) continue;
+
+    const s = state[m.id] || { count: 0, last: 0 };
+    let n = 0;
+    if (s.count === 0 && now - m.joinedTimestamp >= DAY) n = 1; // 1 day after joining
+    else if (s.count === 1 && now - s.last >= 2 * DAY) n = 2; // 2 days after the first one
+    if (!n) continue;
+    if (sent >= 10) break; // max 10 DMs per run, to stay gentle
+
+    try {
+      await m.send({ content: dmText(guild, missing), allowedMentions: { parse: [] } });
+      await logChannel.send({
+        content: `📨 Подсещане **${n}/2** → <@${m.id}> (липсва: ${missing.join(', ')})`,
+        allowedMentions: { parse: [] },
+      });
+    } catch (err) {
+      await logChannel.send({
+        content: `❌ Подсещане ${n}/2 → <@${m.id}> — DM не стигна (затворени лични съобщения)`,
+        allowedMentions: { parse: [] },
+      });
+    }
+    sent++;
+  }
+  if (sent) console.log(`reminders sent: ${sent}`);
+}
+
+// ---------- Weekly officers report ----------
+
+async function weeklyReport(guild) {
+  const channel = await client.channels.fetch(OFFICERS_CHANNEL_ID);
+  const logChannel = LOG_CHANNEL_ID ? await client.channels.fetch(LOG_CHANNEL_ID) : null;
+  const state = logChannel ? await readDmLog(logChannel) : {};
+  const now = Date.now();
+
+  const old = [...guild.members.cache.values()]
+    .filter((m) => !m.user.bot && m.joinedTimestamp && now - m.joinedTimestamp >= 7 * DAY && missingOf(m).length)
+    .sort((a, b) => a.joinedTimestamp - b.joinedTimestamp);
+
+  const lines = [`## 📊 Седмичен отчет — без роли от над 7 дни (${old.length})`];
+  if (!old.length) lines.push('Всички са си избрали роли. 🎉');
+  for (const m of old) {
+    const days = Math.floor((now - m.joinedTimestamp) / DAY);
+    const dms = state[m.id]?.count || 0;
+    lines.push(`• <@${m.id}> — ${days} дни в сървъра · липсва: ${missingOf(m).join(', ')} · подсещания: ${dms}/2`);
+  }
+  for (const part of chunk(lines)) await channel.send({ content: part, allowedMentions: { parse: [] } });
+  console.log(`weekly report posted (${old.length} members)`);
+}
+
 client.once(Events.ClientReady, async (c) => {
-  console.log(`Logged in as ${c.user.tag}`);
+  console.log(`Logged in as ${c.user.tag} (mode: ${MODE})`);
   let code = 0;
   try {
-    await refresh();
+    if (MODE === 'report') {
+      const guild = await client.guilds.fetch(GUILD_ID);
+      await guild.members.fetch();
+      await weeklyReport(guild);
+    } else {
+      await refresh();
+      const guild = await client.guilds.fetch(GUILD_ID);
+      await sendReminders(guild);
+    }
   } catch (err) {
-    console.error('Refresh failed:', err);
+    console.error('Run failed:', err);
     code = 1;
   }
   await client.destroy();
   process.exit(code);
 });
 
-// Safety net: never hang longer than 2 minutes.
+// Safety net: never hang longer than 3 minutes.
 setTimeout(() => {
   console.error('Timed out');
   process.exit(1);
-}, 120000).unref();
+}, 180000).unref();
 
 client.login(TOKEN);
