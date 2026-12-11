@@ -26,3 +26,7 @@ jobs:
           ROSTER_CHANNEL_ID: '1580971232298536994'
           ROLES_CHANNEL_ID: '1580883054434590781'
           LOG_CHANNEL_ID: '1580979979221733376'
+          # In-game guild check (WoW Forever, EU)
+          BNET_CLIENT_ID: ${{ secrets.BNET_CLIENT_ID }}
+          BNET_CLIENT_SECRET: ${{ secrets.BNET_CLIENT_SECRET }}
+          WOW_GUILD_SLUG: 'bulgarian-alliance'
