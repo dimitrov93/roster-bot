@@ -24,3 +24,7 @@ jobs:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           GUILD_ID: '1569758814130020542'
           ROSTER_CHANNEL_ID: '1580971232298536994'
+          ROLES_CHANNEL_ID: '1580883054434590781'
+          LOG_CHANNEL_ID: '1580979979221733376'
+          # Reminder DMs only for people who joined after this moment
+          DM_SINCE: '2026-12-11T16:15:00Z'
