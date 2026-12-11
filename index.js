@@ -6,7 +6,6 @@ const { Client, GatewayIntentBits, Events, Partials } = require('discord.js');
 const TOKEN = process.env.DISCORD_TOKEN;
 const GUILD_ID = process.env.GUILD_ID;
 const CHANNEL_ID = process.env.ROSTER_CHANNEL_ID;
-const DEBOUNCE_MS = Number(process.env.DEBOUNCE_MS || 10000);
 
 if (!TOKEN || !GUILD_ID || !CHANNEL_ID) {
   console.error('Missing DISCORD_TOKEN, GUILD_ID or ROSTER_CHANNEL_ID in environment.');
@@ -124,59 +123,50 @@ const client = new Client({
   partials: [Partials.GuildMember],
 });
 
-let timer = null;
-let running = false;
-
+// One-shot mode: log in, update the roster once, then exit.
+// GitHub Actions runs this on a schedule (see .github/workflows/roster.yml).
 async function refresh() {
-  if (running) return schedule();
-  running = true;
-  try {
-    const guild = await client.guilds.fetch(GUILD_ID);
-    await guild.members.fetch(); // full member list (needs Server Members Intent)
-    const channel = await client.channels.fetch(CHANNEL_ID);
+  const guild = await client.guilds.fetch(GUILD_ID);
+  await guild.members.fetch(); // full member list (needs Server Members Intent)
+  const channel = await client.channels.fetch(CHANNEL_ID);
 
-    const parts = chunk(buildRoster(guild));
+  const parts = chunk(buildRoster(guild));
 
-    // Reuse the bot's own messages in the channel (oldest first), edit them in place.
-    const history = await channel.messages.fetch({ limit: 100 });
-    const mine = [...history.filter((m) => m.author.id === client.user.id).values()]
-      .sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+  // Reuse the bot's own messages in the channel (oldest first), edit them in place.
+  const history = await channel.messages.fetch({ limit: 100 });
+  const mine = [...history.filter((m) => m.author.id === client.user.id).values()]
+    .sort((a, b) => a.createdTimestamp - b.createdTimestamp);
 
-    for (let i = 0; i < parts.length; i++) {
-      if (mine[i]) {
-        if (mine[i].content !== parts[i]) await mine[i].edit({ content: parts[i], allowedMentions: { parse: [] } });
-      } else {
-        await channel.send({ content: parts[i], allowedMentions: { parse: [] } });
-      }
+  for (let i = 0; i < parts.length; i++) {
+    if (mine[i]) {
+      await mine[i].edit({ content: parts[i], allowedMentions: { parse: [] } });
+    } else {
+      await channel.send({ content: parts[i], allowedMentions: { parse: [] } });
     }
-    // Remove leftover messages if the roster got shorter.
-    for (let i = parts.length; i < mine.length; i++) await mine[i].delete().catch(() => {});
+  }
+  // Remove leftover messages if the roster got shorter.
+  for (let i = parts.length; i < mine.length; i++) await mine[i].delete().catch(() => {});
 
-    console.log(`[${new Date().toISOString()}] roster updated (${parts.length} message(s))`);
+  console.log(`[${new Date().toISOString()}] roster updated (${parts.length} message(s))`);
+}
+
+client.once(Events.ClientReady, async (c) => {
+  console.log(`Logged in as ${c.user.tag}`);
+  let code = 0;
+  try {
+    await refresh();
   } catch (err) {
     console.error('Refresh failed:', err);
-  } finally {
-    running = false;
+    code = 1;
   }
-}
-
-// Collapse bursts of role changes into one update.
-function schedule() {
-  clearTimeout(timer);
-  timer = setTimeout(refresh, DEBOUNCE_MS);
-}
-
-client.once(Events.ClientReady, (c) => {
-  console.log(`Logged in as ${c.user.tag}`);
-  refresh();
-  setInterval(refresh, 60 * 60 * 1000); // safety refresh every hour
+  await client.destroy();
+  process.exit(code);
 });
 
-client.on(Events.GuildMemberUpdate, (oldM, newM) => {
-  if (newM.guild.id !== GUILD_ID) return;
-  if (oldM.partial || !oldM.roles.cache.equals(newM.roles.cache) || oldM.displayName !== newM.displayName) schedule();
-});
-client.on(Events.GuildMemberAdd, (m) => m.guild.id === GUILD_ID && schedule());
-client.on(Events.GuildMemberRemove, (m) => m.guild.id === GUILD_ID && schedule());
+// Safety net: never hang longer than 2 minutes.
+setTimeout(() => {
+  console.error('Timed out');
+  process.exit(1);
+}, 120000).unref();
 
 client.login(TOKEN);
