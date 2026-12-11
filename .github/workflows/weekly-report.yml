@@ -1,0 +1,30 @@
+name: Weekly officers report
+
+on:
+  schedule:
+    # Mondays ~08:47 Sofia time
+    - cron: '47 6 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: roster
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install --omit=dev --no-audit --no-fund
+      - run: node index.js
+        env:
+          MODE: report
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          GUILD_ID: '1569758814130020542'
+          ROSTER_CHANNEL_ID: '1580971232298536994'
+          LOG_CHANNEL_ID: '1580979979221733376'
+          OFFICERS_CHANNEL_ID: '1580910855715819652'
