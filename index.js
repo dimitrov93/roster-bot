@@ -12,6 +12,9 @@ const ROLES_CHANNEL_ID = process.env.ROLES_CHANNEL_ID;
 const MODE = process.env.MODE || 'update'; // 'update' (every 10 min) or 'report' (weekly)
 // Only DM people who joined after this moment (ISO date). Empty = everyone.
 const DM_SINCE = process.env.DM_SINCE ? new Date(process.env.DM_SINCE).getTime() : 0;
+const BNET_ID = process.env.BNET_CLIENT_ID;
+const BNET_SECRET = process.env.BNET_CLIENT_SECRET;
+const WOW_GUILD = process.env.WOW_GUILD_SLUG; // e.g. "bulgarian-alliance"
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 
@@ -49,7 +52,7 @@ function rolesOf(member, list) {
   return list.filter((item) => names.includes(clean(typeof item === 'string' ? item : item.name)));
 }
 
-function buildRoster(guild) {
+function buildRoster(guild, nickCheck) {
   const members = guild.members.cache
     .filter((m) => !m.user.bot)
     .sort((a, b) => a.displayName.localeCompare(b.displayName));
@@ -107,6 +110,17 @@ function buildRoster(guild) {
     }
   }
 
+  if (nickCheck) {
+    lines.push('');
+    lines.push(`## 🎮 Ник срещу играта — съвпадат: ${nickCheck.ok}, за проверка: ${nickCheck.problems.length}`);
+    lines.push(...nickCheck.problems);
+    if (nickCheck.notInDiscord.length) {
+      const list = nickCheck.notInDiscord.slice(0, 40).join(', ');
+      const more = nickCheck.notInDiscord.length > 40 ? ` … и още ${nickCheck.notInDiscord.length - 40}` : '';
+      lines.push(`**В гилдията, но не са в Discord (${nickCheck.notInDiscord.length}):** ${list}${more}`);
+    }
+  }
+
   return lines;
 }
 
@@ -126,6 +140,85 @@ function chunk(lines) {
   return out;
 }
 
+// ---------- Nickname check against the in-game guild roster (Battle.net API, WoW Forever) ----------
+
+const CLASS_BY_ID = { 1: 'Warrior', 2: 'Paladin', 3: 'Hunter', 4: 'Rogue', 5: 'Priest', 7: 'Shaman', 8: 'Mage', 9: 'Warlock', 11: 'Druid' };
+const norm = (s) =>
+  String(s || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N} ]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+async function fetchGuildRoster() {
+  if (!BNET_ID || !BNET_SECRET || !WOW_GUILD) return null;
+  const tokRes = await fetch('https://oauth.battle.net/token', {
+    method: 'POST',
+    headers: {
+      Authorization: 'Basic ' + Buffer.from(`${BNET_ID}:${BNET_SECRET}`).toString('base64'),
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: 'grant_type=client_credentials',
+  });
+  if (!tokRes.ok) throw new Error(`Battle.net token: HTTP ${tokRes.status}`);
+  const { access_token } = await tokRes.json();
+
+  const url = `https://eu.api.blizzard.com/data/wow/guild/${encodeURIComponent(WOW_GUILD)}/roster?namespace=profile-forever-eu&locale=en_GB`;
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${access_token}` } });
+  if (!res.ok) throw new Error(`Guild roster: HTTP ${res.status}`);
+  const data = await res.json();
+  const members = (data.members || []).map((x) => {
+    const c = x.character || {};
+    const surname = typeof c.surname === 'string' ? c.surname : c.surname?.name || '';
+    return {
+      first: c.name || '',
+      full: [c.name, surname].filter(Boolean).join(' '),
+      cls: CLASS_BY_ID[c.playable_class?.id] || null,
+    };
+  });
+  if (members.length) console.log(`guild roster: ${members.length} characters (fields: ${Object.keys(data.members[0].character || {}).join(', ')})`);
+  return members;
+}
+
+// Compare every Discord member's server nickname with the guild roster.
+function checkNicknames(guild, roster) {
+  const byFull = new Map();
+  const byFirst = new Map();
+  for (const ch of roster) {
+    byFull.set(norm(ch.full), ch);
+    const k = norm(ch.first);
+    byFirst.set(k, byFirst.has(k) ? 'many' : ch);
+  }
+  const used = new Set();
+  const problems = [];
+  let ok = 0;
+  for (const m of guild.members.cache.values()) {
+    if (m.user.bot) continue;
+    const nick = norm(m.displayName);
+    let ch = byFull.get(nick);
+    let partial = false;
+    if (!ch) {
+      const f = byFirst.get(nick.split(' ')[0]);
+      if (f && f !== 'many') (ch = f), (partial = true);
+    }
+    if (!ch) {
+      problems.push(`• ❌ **${m.displayName}** — няма такъв герой в гилдията`);
+      continue;
+    }
+    used.add(ch);
+    const chosen = rolesOf(m, CLASSES).map((c) => c.name);
+    if (ch.cls && chosen.length && !chosen.includes(ch.cls)) {
+      problems.push(`• ⚠️ **${m.displayName}** — героят ${ch.full} е **${ch.cls}**, а в Discord: ${chosen.join(', ')}`);
+    } else if (partial) {
+      problems.push(`• ⚠️ **${m.displayName}** — само първото име съвпада (в играта: ${ch.full})`);
+    } else ok++;
+  }
+  const notInDiscord = roster.filter((c) => !used.has(c)).map((c) => c.full);
+  return { ok, problems, notInDiscord };
+}
+
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers],
   partials: [Partials.GuildMember],
@@ -138,7 +231,15 @@ async function refresh() {
   await guild.members.fetch(); // full member list (needs Server Members Intent)
   const channel = await client.channels.fetch(CHANNEL_ID);
 
-  const parts = chunk(buildRoster(guild));
+  let nickCheck = null;
+  try {
+    const roster = await fetchGuildRoster();
+    if (roster) nickCheck = checkNicknames(guild, roster);
+  } catch (err) {
+    console.error('Nickname check skipped:', err.message);
+  }
+
+  const parts = chunk(buildRoster(guild, nickCheck));
 
   // Reuse the bot's own messages in the channel (oldest first), edit them in place.
   const history = await channel.messages.fetch({ limit: 100 });
