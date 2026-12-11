@@ -221,12 +221,12 @@ async function sendReminders(guild) {
     try {
       await m.send({ content: dmText(guild, missing), allowedMentions: { parse: [] } });
       await logChannel.send({
-        content: `📨 Подсещане **${n}/2** → <@${m.id}> (липсва: ${missing.join(', ')})`,
+        content: `📨 Подсещане **${n}/2** → <@${m.id}> **${m.displayName}** (липсва: ${missing.join(', ')})`,
         allowedMentions: { parse: [] },
       });
     } catch (err) {
       await logChannel.send({
-        content: `❌ Подсещане ${n}/2 → <@${m.id}> — DM не стигна (затворени лични съобщения)`,
+        content: `❌ Подсещане ${n}/2 → <@${m.id}> **${m.displayName}** — DM не стигна (затворени лични съобщения)`,
         allowedMentions: { parse: [] },
       });
     }
@@ -252,7 +252,7 @@ async function weeklyReport(guild) {
   for (const m of old) {
     const days = Math.floor((now - m.joinedTimestamp) / DAY);
     const dms = state[m.id]?.count || 0;
-    lines.push(`• <@${m.id}> — ${days} дни в сървъра · липсва: ${missingOf(m).join(', ')} · подсещания: ${dms}/2`);
+    lines.push(`• <@${m.id}> **${m.displayName}** — ${days} дни в сървъра · липсва: ${missingOf(m).join(', ')} · подсещания: ${dms}/2`);
   }
   for (const part of chunk(lines)) await channel.send({ content: part, allowedMentions: { parse: [] } });
   console.log(`weekly report posted (${old.length} members)`);
